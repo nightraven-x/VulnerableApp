@@ -1,0 +1,198 @@
+# Docker side of the log size limits. For the fork only, not part of the pull request.
+#
+# How to make the branch `log-test`, so that the "new" job gets the fix:
+#   git switch -c log-test fix/log-size-limits
+#   mkdir -p .github/workflows
+#   cp /path/to/vm-test.yml .github/workflows/vm-test.yml
+#   git add .github/workflows/vm-test.yml
+#   git commit -m "ci: log size VM test"
+#   git push origin log-test
+# Actions must be enabled on the fork. The "Run workflow" button only shows if this file
+# is also on the fork's default branch.
+name: Log size limits VM test
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [log-test]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.side }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [old, new]
+    env:
+      SIDE: ${{ matrix.side }}
+      APP: http://localhost/VulnerableApp
+      COMPOSE_FILE: docker-compose.local.yml
+      # About 8 KB of app log each, so well over 100 MB.
+      REQUESTS: "20000"
+    defaults:
+      run:
+        # An explicit "bash" runs with -e and -o pipefail.
+        shell: bash
+
+    steps:
+      - name: Check out upstream master (old)
+        if: matrix.side == 'old'
+        uses: actions/checkout@v4
+        with:
+          repository: SasanLabs/VulnerableApp
+          ref: 71b6ef1a7bc2a306cc37828f7b19fae795132528
+
+      - name: Check out the fix (new)
+        if: matrix.side == 'new'
+        uses: actions/checkout@v4
+
+      - name: The fix is in this checkout
+        if: matrix.side == 'new'
+        run: |
+          grep -q SizeBasedTriggeringPolicy src/main/resources/log4j2.xml
+          for f in docker-compose.yml docker-compose.without_llm.yml docker-compose.local.yml docker-compose.prod.yml; do
+            grep -q '^x-logging:' "$f"
+          done
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+
+      - name: Build the image
+        run: |
+          chmod +x gradlew
+          ./gradlew jibDockerBuild --no-daemon
+
+      - name: Start the containers
+        run: docker compose up -d
+
+      - name: Wait for the app
+        run: timeout 300 bash -c 'until curl -fs -o /dev/null --max-time 5 "$APP/"; do sleep 5; done'
+
+      - name: Log settings of every container
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          ids=$(docker compose ps -aq)
+          docker inspect --format '{{.Name}} {{json .HostConfig.LogConfig}}' $ids | tee "$RUNNER_TEMP/out/logconfig.txt"
+
+      - name: Send the error requests
+        run: |
+          out="$RUNNER_TEMP/out"
+          mkdir -p "$out/resp"
+          curl -sS --parallel --parallel-max 8 --max-time 60 -o "$out/resp/#1" -w '%{http_code}\n' \
+            "$APP/ErrorBasedSQLInjectionVulnerability/LEVEL_1?id=1%27&n=[1-$REQUESTS]" > "$out/codes.txt"
+
+      - name: Every request got the SQL error answer
+        run: |
+          out="$RUNNER_TEMP/out"
+          fail() { echo "FAIL: $*"; exit 1; }
+          sent=$(wc -l < "$out/codes.txt")
+          ok=$(grep -c -x 200 "$out/codes.txt" || true)
+          bodies=$(find "$out/resp" -type f | wc -l)
+          echo "answers: $sent, status 200: $ok, bodies: $bodies, wanted: $REQUESTS"
+          [ "$sent" -eq "$REQUESTS" ] || fail "number of answers"
+          [ "$ok" -eq "$REQUESTS" ] || fail "status other than 200"
+          [ "$bodies" -eq "$REQUESTS" ] || fail "number of bodies"
+          for want in '"isCarPresent": false' '"moreInfo"'; do
+            with=$(grep -r -l -F "$want" "$out/resp" | wc -l) || fail "no body has $want"
+            [ "$with" -eq "$REQUESTS" ] || fail "only $with bodies have $want"
+          done
+
+      - name: Measure both logs
+        run: |
+          out="$RUNNER_TEMP/out"
+          sleep 10
+          cid=$(docker compose ps -q VulnerableApp-base)
+          [ -n "$cid" ]
+          log=$(docker inspect --format '{{.LogPath}}' "$cid")
+          [ -n "$log" ]
+          echo "--- Docker log files of VulnerableApp-base (bytes)"
+          sudo bash -c 'stat -c "%s %n" "$1"*' _ "$log" | tee "$out/docker-logs.txt"
+          echo "--- /logs of VulnerableApp-base (bytes)"
+          docker cp "$cid:/logs" "$out/logs"
+          (cd "$out/logs" && stat -c '%s %n' -- *) | tee "$out/app-logs.txt"
+
+      - name: Check the sizes
+        run: |
+          out="$RUNNER_TEMP/out"
+          fail() { echo "FAIL: $*"; exit 1; }
+          # Prints "total count" of a "size name" list. Fails on an empty list or a bad size.
+          total() { awk '$1 !~ /^[0-9]+$/ { bad = 1 } { s += $1; n++ } END { if (bad || !n) exit 1; printf "%.0f %d\n", s, n }' "$1"; }
+
+          d=$(total "$out/docker-logs.txt") || fail "no Docker log sizes"
+          a=$(total "$out/app-logs.txt") || fail "no /logs sizes"
+          read -r docker_bytes docker_files <<< "$d"
+          read -r app_bytes app_files <<< "$a"
+          server=$(awk '$2 == "server.log" { print $1 }' "$out/app-logs.txt")
+          [ -n "$server" ] || fail "no server.log"
+          saved=$(grep -c ' server_.*\.log$' "$out/app-logs.txt" || true)
+          echo "Docker: $docker_bytes bytes in $docker_files file(s)"
+          echo "/logs: $app_bytes bytes in $app_files file(s), server.log $server, saved files $saved"
+
+          case "$SIDE" in
+            old)
+              [ "$docker_files" -eq 1 ] || fail "Docker log is not one file"
+              [ "$docker_bytes" -gt 30000000 ] || fail "Docker log is not over 30 MB"
+              [ "$server" -gt 100000000 ] || fail "server.log is not over 100 MB"
+              ;;
+            new)
+              want=' {"Type":"json-file","Config":{"max-file":"3","max-size":"10m"}}'
+              containers=$(wc -l < "$out/logconfig.txt")
+              limited=$(grep -c -F "$want" "$out/logconfig.txt" || true)
+              [ "$containers" -eq 3 ] || fail "expected 3 containers, got $containers"
+              [ "$limited" -eq "$containers" ] || fail "only $limited of $containers containers have the limits"
+              # 3 files of 10,000,000 bytes, each can pass the limit by one entry.
+              [ "$docker_files" -le 3 ] || fail "more than 3 Docker log files"
+              [ "$docker_bytes" -le 31000000 ] || fail "Docker logs over 31 MB"
+              # Two full files at least, or the limit was never reached.
+              [ "$docker_bytes" -gt 20000000 ] || fail "Docker logs never rotated"
+              # 10 files of 10,485,760 bytes (104,857,600), each can pass the limit by a few events.
+              [ "$app_bytes" -le 106000000 ] || fail "/logs over 106 MB"
+              [ "$saved" -eq 9 ] || fail "expected 9 saved files"
+              ;;
+            *) fail "unknown side $SIDE" ;;
+          esac
+
+      - name: The app still answers
+        run: |
+          curl -fsS --max-time 30 "$APP/ErrorBasedSQLInjectionVulnerability/LEVEL_1?id=1%27" | grep -F '"isCarPresent": false'
+
+      - name: Restart the app twice
+        run: |
+          for mark in MARK1 MARK2; do
+            curl -fsS --max-time 30 -o /dev/null "$APP/AuthenticationVulnerability/LEVEL_2?username=$mark&password=x"
+            docker compose restart VulnerableApp-base
+            # The facade may still hold the old address of the app in its DNS cache.
+            docker compose restart VulnerableApp-facade
+            timeout 300 bash -c 'until curl -fs -o /dev/null --max-time 5 "$APP/"; do sleep 5; done'
+          done
+          sleep 10
+          docker compose cp VulnerableApp-base:/logs "$RUNNER_TEMP/out/logs-after"
+
+      - name: The logs saved by both restarts are still there
+        run: |
+          out="$RUNNER_TEMP/out"
+          fail() { echo "FAIL: $*"; exit 1; }
+          ls -l "$out/logs-after"
+          kept=$(cat "$out"/logs-after/server_*.log | grep -o 'MARK[12]' | sort -u | tr '\n' ' ' || true)
+          echo "marks in the saved files: ${kept:-none}"
+          # MARK2 is in the log saved by the second restart. Without it nothing was measured.
+          [[ $kept == *MARK2* ]] || fail "the log saved by the second restart is missing"
+          # The old name has only the date, so "old" is expected to lose MARK1. Printed only.
+          if [ "$SIDE" = new ] && [ "$kept" != "MARK1 MARK2 " ]; then fail "a saved log was lost"; fi
+
+      - name: The app still answers after the restarts
+        run: |
+          curl -fsS --max-time 30 "$APP/ErrorBasedSQLInjectionVulnerability/LEVEL_1?id=1%27" | grep -F '"isCarPresent": false'
+
+      - name: Container logs on failure
+        if: failure()
+        run: docker compose logs --no-color --tail 100
